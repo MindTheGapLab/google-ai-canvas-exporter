@@ -1,10 +1,13 @@
 // ==UserScript==
-// @name              Google AI Canvas Exporter
-// @description       Export verified Google AI Mode conversations and inline, side, or legacy canvases as Markdown and HTML. Frame source is accepted only through a route-scoped local bridge.
-// @author            lowestprime x Claude Opus 4.6 Max Agent
-// @namespace         https://greasyfork.org/en/users/823161-lowestprime
+// @name              Google AI Canvas Exporter (Mobile)
+// @description       Export verified Google AI Mode conversations and inline, side, or legacy canvases as Markdown and HTML. Frame source is accepted only through a route-scoped local bridge. Dormant by default on load; wake via gce:open event or bookmarklet.
+// @author            lowestprime x Claude Opus 4.6 Max Agent (MindTheGapLab mobile fork)
+// @namespace         mindthegaplab/google-ai-canvas-exporter
 // @license           MIT
-// @version           5.0.14
+// @version           5.0.14-mtgl.1
+// @homepageURL       https://github.com/MindTheGapLab/google-ai-canvas-exporter/tree/MindTheGapLab-mobile
+// @updateURL         https://raw.githubusercontent.com/MindTheGapLab/google-ai-canvas-exporter/MindTheGapLab-mobile/userscript/Google_AI_Canvas_Exporter.user.js
+// @downloadURL       https://raw.githubusercontent.com/MindTheGapLab/google-ai-canvas-exporter/MindTheGapLab-mobile/userscript/Google_AI_Canvas_Exporter.user.js
 // @match             *://www.google.com/search*
 // @match             *://*.google.com/search*
 // @match             https://*.scf.usercontent.goog/search-sandbox/shim.html*
@@ -20,9 +23,11 @@
     // Only fixed event names, counters and booleans; no content, URLs or identifiers.
     const DEBUG = false;
     const TAG = '[GCE]';
-    const VERSION = '5.0.14';
+    const VERSION = '5.0.14-mtgl.1';
     const INLINE_MESSAGE = 'gce-inline-canvas-v1';
     const MAX_INLINE_HTML = 5_000_000;
+    const WAKE_EVENT = 'gce:open';
+    const FAB_POS_STORAGE_KEY = 'gce.fabPos.v1';
     const DEBUG_EVENTS = new Set([
         'frame.shim', 'frame.blob', 'frame.forwarded', 'top.ready',
         'canvas.legacy-source', 'canvas.inline', 'canvas.modern', 'canvas.legacy',
@@ -191,8 +196,8 @@
     const SELECTORS = Object.freeze({
         conversationHost: '[jsname="coFSxe"], [jsname="guest_container_"]',
         threadIdentity: '[data-session-thread-id]',
-        turn: '.CKgc1d',
-        segmentRoot: '.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb',
+        turn: '.CKgc1d, [data-scope-id="turn"]',
+        segmentRoot: '.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb, [data-scope-id="turn"]',
         turnRoot: '[data-xid="aim-mars-turn-root"]',
         prompt: '.ilZyRc.R7mRQb, .Ax52xb',
         mixedPrompt: '.Ax52xb',
@@ -200,13 +205,13 @@
         turnDate: '.L6HOGc, time, .kwdzO, [data-xid="DChuCc"]',
         promptChrome: 'button, [role="button"], .iMqumd, [aria-hidden="true"], [hidden], ' +
             'script, style, svg, input, select, textarea, nav, form',
-        response: '[data-xid="VpUvz"], [jsname="KFl8ub"].mZJni',
+        response: '[data-xid="VpUvz"], [jsname="KFl8ub"].mZJni, [data-subtree="aimc"] [data-container-id="main-col"]',
         citation: '.WBgIic',
         canvasIframe: 'iframe[src*="scf.usercontent.goog"], iframe.lQ27pc',
         modernCanvasSource: '[data-xid="mnldjf"]',
         sourceAside: '[data-xid="aim-aside-initial-corroboration-container"], .N6Axvb',
         probe: '[jsname="coFSxe"], [jsname="guest_container_"], .CKgc1d, ' +
-            '[data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb, ' +
+            '[data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb, [data-scope-id="turn"], ' +
             'iframe[src*="scf.usercontent.goog"], iframe.lQ27pc, [data-xid="mnldjf"]'
     });
     const TEST_MODE = globalThis.__GCE_TEST_MODE__ === true;
@@ -255,6 +260,8 @@
     const navigationCanvasBlocks = new WeakMap();
     let topPageReady = false;
     let routeListenersInstalled = false;
+    let awake = false;
+    let fabResizeListening = false;
     let nextTurnOrder = 0;
     let workTimer = null;
     let discoveryGeneration = 0;
@@ -292,6 +299,7 @@
             enabled: DEBUG,
             counters: { ...diagnosticCounts },
             state: {
+                awake,
                 aiMode: isPotentialAIModeURL(),
                 routeCandidate: isConversationRouteCandidate(),
                 hostConnected: !!getConversationHost()?.isConnected,
@@ -481,10 +489,22 @@
         }
     }
 
+    function getConversationHostRaw() {
+        const hosts = document.querySelectorAll(SELECTORS.conversationHost);
+        // Google can retain the previous host, hidden, beside its replacement.
+        // The normal single-host path needs no visibility/layout reads.
+        if (hosts.length === 1) return hosts[0];
+        if (hosts.length > 1) return [...hosts].find(isReviewVisible) || hosts[0];
+        return document.querySelector(SELECTORS.turnRoot)?.parentElement
+            || document.querySelector(SELECTORS.segmentRoot)?.parentElement
+            || null;
+    }
+
     function isConversationRouteCandidate(href = location.href) {
         if (!isPotentialAIModeURL(href)) return false;
         const url = new URL(href, location.href);
-        return !!(getActiveThreadId() || url.searchParams.get('mstk') || url.searchParams.get('smstk') || url.searchParams.get('mtid')
+        return !!(getActiveThreadId() || getHostThreadId() || url.searchParams.get('mstk')
+            || url.searchParams.get('smstk') || url.searchParams.get('mtid')
             || textCompact(url.searchParams.get('q') || ''));
     }
 
@@ -498,7 +518,7 @@
     }
 
     function getHostThreadId() {
-        const host = getConversationHost();
+        const host = getConversationHostRaw();
         if (!host) return '';
         const ids = new Set([...host.querySelectorAll(SELECTORS.threadIdentity)]
             .map(node => node.getAttribute('data-session-thread-id')).filter(Boolean));
@@ -513,7 +533,7 @@
             mtid: target ? url.searchParams.get('mtid') || '' : '',
             state: target ? url.searchParams.get('mstk') || url.searchParams.get('smstk') || '' : '',
             thread: target ? getActiveThreadId() : '', session: target ? getHostThreadId() : '' };
-        identity.candidate = target && !!(identity.mtid || identity.thread || identity.query || identity.state);
+        identity.candidate = target && !!(identity.mtid || identity.thread || identity.session || identity.query || identity.state);
         return identity;
     }
 
@@ -667,14 +687,7 @@
 
     function getConversationHost() {
         if (!isConversationRouteCandidate()) return null;
-        const hosts = document.querySelectorAll(SELECTORS.conversationHost);
-        // Google can retain the previous host, hidden, beside its replacement.
-        // The normal single-host path needs no visibility/layout reads.
-        if (hosts.length === 1) return hosts[0];
-        if (hosts.length > 1) return [...hosts].find(isReviewVisible) || hosts[0];
-        return document.querySelector(SELECTORS.turnRoot)?.parentElement
-            || document.querySelector(SELECTORS.segmentRoot)?.parentElement
-            || null;
+        return getConversationHostRaw();
     }
 
     function compareDOMOrder(a, b) {
@@ -794,10 +807,12 @@
         const roots = [...new Set(candidates)].filter(el => {
             if (isExcludedConversationNode(el)) return false;
             if (el.matches('.CKgc1d, [data-xid="pJN44d"]')) return true;
-            if (el.matches('.AsFDjf.Vaqf8d')) return !el.closest('[data-xid="pJN44d"]');
-            if (el.matches('.Eltaeb')) return !el.closest('.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d');
+            if (el.matches('[data-scope-id="turn"]'))
+                return !el.closest('.CKgc1d, [data-xid="pJN44d"]') && !el.querySelector('.CKgc1d, [data-xid="pJN44d"]');
+            if (el.matches('.AsFDjf.Vaqf8d')) return !el.closest('[data-xid="pJN44d"], [data-scope-id="turn"]');
+            if (el.matches('.Eltaeb')) return !el.closest('.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d, [data-scope-id="turn"]');
             if (el.matches(SELECTORS.response))
-                return !el.closest('.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb');
+                return !el.closest('.CKgc1d, [data-xid="pJN44d"], .AsFDjf.Vaqf8d, .Eltaeb, [data-scope-id="turn"]');
             return false;
         });
 
@@ -1383,6 +1398,59 @@
         }
     }
 
+    function loadSavedFabPos() {
+        try {
+            const raw = localStorage.getItem(FAB_POS_STORAGE_KEY);
+            if (!raw || raw.length > 256) return null;
+            const parsed = JSON.parse(raw);
+            if (typeof parsed?.left === 'number' && typeof parsed?.top === 'number' &&
+                Number.isFinite(parsed.left) && Number.isFinite(parsed.top)) {
+                return { left: parsed.left, top: parsed.top };
+            }
+        } catch (_) { /* Ignore blocked or invalid storage. */ }
+        return null;
+    }
+
+    function saveFabPos(pos) {
+        try {
+            localStorage.setItem(FAB_POS_STORAGE_KEY, JSON.stringify({
+                left: Math.round(pos.left),
+                top: Math.round(pos.top)
+            }));
+        } catch (_) { /* Ignore blocked storage. */ }
+    }
+
+    function clampFabPos(left, top, el = fabEl) {
+        const vv = window.visualViewport;
+        const vw = vv ? vv.width : window.innerWidth;
+        const vh = vv ? vv.height : window.innerHeight;
+        const offsetLeft = vv ? vv.offsetLeft : 0;
+        const offsetTop = vv ? vv.offsetTop : 0;
+        const size = el?.getBoundingClientRect?.().width || (window.innerWidth <= 768 ? 38 : 54);
+        const pad = 12;
+        const minX = offsetLeft + pad;
+        const maxX = Math.max(minX, offsetLeft + vw - size - pad);
+        const minY = offsetTop + pad;
+        const maxY = Math.max(minY, offsetTop + vh - size - pad);
+        return {
+            left: Math.min(maxX, Math.max(minX, left)),
+            top: Math.min(maxY, Math.max(minY, top))
+        };
+    }
+
+    function applyFabPos(pos = loadSavedFabPos()) {
+        if (!fabEl || !pos) return;
+        const clamped = clampFabPos(pos.left, pos.top, fabEl);
+        fabEl.style.left = `${Math.round(clamped.left)}px`;
+        fabEl.style.top = `${Math.round(clamped.top)}px`;
+        fabEl.style.right = 'auto';
+        fabEl.style.bottom = 'auto';
+    }
+
+    function onFabViewportResize() {
+        if (fabEl?.isConnected) applyFabPos();
+    }
+
     function canvasRoutePreferences(create = false) {
         const logicalRoute = currentRouteKey || deriveRouteKey();
         const route = routeIdentity?.mtid ? `mtid:${routeIdentity.mtid}` :
@@ -1932,9 +2000,11 @@
                 inlineChallenges.delete(nonce);
             }
         }
-        captureMountedTurns();
-        reconcileTargetState();
-        refreshOpenCanvasPanel();
+        if (awake) {
+            captureMountedTurns();
+            reconcileTargetState();
+            refreshOpenCanvasPanel();
+        }
         return true;
     }
 
@@ -1944,7 +2014,10 @@
             !isScfOrigin(event.origin) || !validateInlineCanvasHTML(data.html) ||
             !isConversationRouteCandidate()) return false;
         const route = deriveRouteKey();
-        if (currentRouteKey && currentRouteKey !== route) return false;
+        if (currentRouteKey && currentRouteKey !== route) {
+            if (awake) return false;
+            resetRouteState(route);
+        }
         for (const iframe of document.querySelectorAll(SELECTORS.canvasIframe)) {
             if (!isInlineCanvasIframe(iframe) || !document.contains(iframe)) continue;
             try {
@@ -2199,7 +2272,7 @@
     }
 
     function ensureRecoveryControl() {
-        if (!hasQuarantinedTurnNodes() || !visibleReviewSegments().some(item => item.quarantined)) {
+        if (!awake || !hasQuarantinedTurnNodes() || !visibleReviewSegments().some(item => item.quarantined)) {
             removeRecoveryUI();
             return false;
         }
@@ -2362,6 +2435,10 @@
     }
 
     function reconcileTargetState() {
+        if (!awake) {
+            removeExporterUI();
+            return false;
+        }
         if (!isConversationRouteCandidate()) {
             debugEvent('ui.off-target');
             debugObservation.mounted = debugObservation.quarantined = debugObservation.rejected = 0;
@@ -2443,7 +2520,7 @@
     }
 
     function startCanvasObserver() {
-        if (canvasObserver || !isConversationRouteCandidate()) return;
+        if (!awake || canvasObserver || !isConversationRouteCandidate()) return;
         const canvasProbe = `${SELECTORS.canvasIframe}, ${SELECTORS.modernCanvasSource}`;
         canvasObserver = new MutationObserver(mutations => {
             let relevant = false;
@@ -2483,7 +2560,7 @@
     }
 
     function runScheduledDiscovery(routeKey, generation) {
-        if (generation !== discoveryGeneration) return;
+        if (!awake || generation !== discoveryGeneration) return;
         workTimer = null;
         if (routeKey !== deriveRouteKey() || (currentRouteKey && routeKey !== currentRouteKey) ||
             !isConversationRouteCandidate()) {
@@ -2508,6 +2585,7 @@
     }
 
     function scheduleDiscovery(root = document.documentElement) {
+        if (!awake) return;
         if (root) pendingProbeRoots.add(root);
         if (workTimer !== null) return;
         const generation = discoveryGeneration;
@@ -2519,7 +2597,7 @@
     }
 
     function startObserver(root) {
-        if (!root || observerRoot === root) return;
+        if (!awake || !root || observerRoot === root) return;
         stopObserver();
         invalidateHydration();
         observerRoot = root;
@@ -2586,7 +2664,7 @@
     }
 
     function onPassiveScroll() {
-        if (hydrationPromise) return;
+        if (!awake || hydrationPromise) return;
         if (hasExportableConversation()) scheduleDiscovery(getConversationHost() || document.documentElement);
     }
 
@@ -2614,7 +2692,7 @@
     }
 
     function beginNavigationBoundary() {
-        if (!isConversationRouteCandidate()) return;
+        if (!awake || !isConversationRouteCandidate()) return;
         debugEvent('route.boundary.intent');
         const next = readRouteIdentity();
         const blocks = mountedNavigationBlocks();
@@ -2629,6 +2707,7 @@
     }
 
     function reconcileRoute(navigationKind = 'poll') {
+        if (!awake) return;
         debugEvent(navigationKind === 'pushState' ? 'route.observe.push' : navigationKind === 'replaceState'
             ? 'route.observe.replace' : navigationKind === 'popstate' ? 'route.observe.history' : 'route.observe.poll');
         const next = readRouteIdentity();
@@ -2738,7 +2817,7 @@
             container === document.documentElement || container === document.body ? window.scrollY : 0);
     }
 
-    function waitForMutationQuiet(root, signal, quietMs = 120, maxMs = 500) {
+    function waitForMutationQuiet(root, signal, quietMs = 250, maxMs = 1200) {
         return new Promise(resolve => {
             if (signal.aborted) return resolve(false);
             let quietTimer;
@@ -2895,10 +2974,14 @@
                     // A progress render can coincide with a host/viewport
                     // remount, including the final stable-bottom callback.
                     if (getConversationHost() !== traversedHost || getScrollContainer() !== container) continue;
+                    const vv = window.visualViewport;
+                    const vvDelta = vv && (!vv.scale || vv.scale <= 1.05)
+                        ? Math.min(200, Math.max(0, Math.round((window.innerHeight || vv.height) - vv.height)))
+                        : 0;
                     const viewport = Math.max(container.clientHeight || window.innerHeight || 600, 200);
                     const maxTop = Math.max(0, container.scrollHeight - viewport);
                     const top = getScrollPosition(container);
-                    const atBottom = top >= maxTop - 4;
+                    const atBottom = top >= maxTop - (28 + vvDelta);
                     const currentExtent = extent();
                     if (atBottom && turnCache.size === lastCount && added === 0 && currentExtent === lastExtent) stableBottom++;
                     else if (atBottom) stableBottom = 1;
@@ -2976,9 +3059,14 @@
   background:linear-gradient(135deg,#5BA3FF,#5292F9,#7C4DFF);border:none;cursor:pointer;
   box-shadow:0 4px 16px rgba(82,146,249,.4),0 2px 8px rgba(0,0,0,.3);z-index:2147483646;
   display:flex;align-items:center;justify-content:center;transition:all .2s cubic-bezier(.2,0,0,1);
-  color:#fff;padding:0}
+  color:#fff;padding:0;touch-action:none;user-select:none;-webkit-user-select:none}
+@media (max-width: 768px) {
+  .gce-fab{width:38px;height:38px;bottom:calc(96px + env(safe-area-inset-bottom, 0px));right:14px;z-index:2147483645}
+  .gce-recovery{bottom:calc(96px + env(safe-area-inset-bottom, 0px));right:14px}
+}
 .gce-fab:hover{transform:scale(1.08);box-shadow:0 6px 24px rgba(82,146,249,.5),0 4px 12px rgba(0,0,0,.4)}
 .gce-fab:active{transform:scale(.95)}
+.gce-fab.dragging{transition:none;transform:scale(1.06)}
 .gce-fab svg{width:26px;height:26px;pointer-events:none}
 .gce-fab-badge{position:absolute;top:-3px;right:-3px;min-width:20px;height:20px;border-radius:10px;
   background:#FF878F;color:#0A0A0A;font:700 11px/20px 'Google Sans',sans-serif;text-align:center;
@@ -3073,8 +3161,73 @@
     //  FAB
     // ═══════════════════════════════════════════════════════════
 
+    function bindFabDrag(el) {
+        let pointerId = null;
+        let startX = 0;
+        let startY = 0;
+        let originLeft = 0;
+        let originTop = 0;
+        let moved = false;
+        let suppressClick = false;
+        let suppressTimer = null;
+
+        el.addEventListener('pointerdown', event => {
+            if (event.button > 0) return;
+            const rect = el.getBoundingClientRect();
+            pointerId = event.pointerId;
+            startX = event.clientX;
+            startY = event.clientY;
+            originLeft = rect.left;
+            originTop = rect.top;
+            moved = false;
+            try { el.setPointerCapture(pointerId); } catch (_) { /* Ignore synthetic events. */ }
+        });
+
+        el.addEventListener('pointermove', event => {
+            if (pointerId === null || event.pointerId !== pointerId) return;
+            const dx = event.clientX - startX;
+            const dy = event.clientY - startY;
+            if (!moved && Math.hypot(dx, dy) < 7) return;
+            moved = true;
+            el.classList.add('dragging');
+            const clamped = clampFabPos(originLeft + dx, originTop + dy, el);
+            el.style.left = `${Math.round(clamped.left)}px`;
+            el.style.top = `${Math.round(clamped.top)}px`;
+            el.style.right = 'auto';
+            el.style.bottom = 'auto';
+        });
+
+        const finishPointer = event => {
+            if (pointerId === null || event.pointerId !== pointerId) return;
+            try { el.releasePointerCapture(pointerId); } catch (_) { /* Ignore synthetic events. */ }
+            pointerId = null;
+            el.classList.remove('dragging');
+            if (moved) {
+                const rect = el.getBoundingClientRect();
+                const clamped = clampFabPos(rect.left, rect.top, el);
+                applyFabPos(clamped);
+                saveFabPos(clamped);
+                suppressClick = true;
+                clearTimeout(suppressTimer);
+                suppressTimer = setTimeout(() => { suppressClick = false; }, 400);
+            }
+        };
+
+        el.addEventListener('pointerup', finishPointer);
+        el.addEventListener('pointercancel', finishPointer);
+        el.addEventListener('click', event => {
+            event.stopPropagation();
+            if (suppressClick) {
+                suppressClick = false;
+                clearTimeout(suppressTimer);
+                return;
+            }
+            openExportPanel();
+        });
+    }
+
     function ensureFAB() {
-        if (!document.body) return;
+        if (!awake || !document.body) return;
         injectStyles();
         if (fabEl?.isConnected) return;
         debugEvent(fabEl ? 'ui.restored' : 'ui.created');
@@ -3082,10 +3235,16 @@
         lastBadgeTurn = -1;
         fabEl = document.createElement('button');
         fabEl.className = 'gce-fab';
-        fabEl.title = 'Google AI Canvas Exporter';
+        fabEl.title = 'Google AI Canvas Exporter (drag to move)';
         fabEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span class="gce-fab-badge">0</span><span class="gce-fab-dot"></span>`;
-        fabEl.addEventListener('click', e => { e.stopPropagation(); openExportPanel(); });
+        bindFabDrag(fabEl);
         document.body.appendChild(fabEl);
+        applyFabPos();
+        if (!fabResizeListening) {
+            fabResizeListening = true;
+            window.addEventListener('resize', onFabViewportResize);
+            window.visualViewport?.addEventListener('resize', onFabViewportResize);
+        }
     }
 
     function renderInlineMarkdown(value) {
@@ -3552,9 +3711,29 @@
                 if (key === 'frontmatter' || key === 'turnDates') schedulePreviewRefresh();
             });
         }
-        ov.querySelector('#gce-refresh-preview')?.addEventListener('click', () =>
-            updateConversationPanel(null, { renderPreview: true })
-        );
+        ov.querySelector('#gce-refresh-preview')?.addEventListener('click', async event => {
+            if (!panelActive()) return;
+            if (!event.isTrusted) {
+                updateConversationPanel(null, { renderPreview: true });
+                return;
+            }
+            hydrationFinished = false;
+            updateConversationPanel('Re-hydrating thread…', { renderPreview: false });
+            invalidateHydration();
+            try {
+                const result = await hydrateConversation(progress => {
+                    if (panelActive()) {
+                        updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached`);
+                    }
+                });
+                if (!panelActive()) return;
+                hydrationResult = result;
+                hydrationFinished = true;
+                updateConversationPanel(hydrationStatus(result), { renderPreview: true });
+            } catch (_) {
+                if (panelActive()) updateConversationPanel('Refresh could not finish.', { renderPreview: true });
+            }
+        });
 
         ov.querySelector('#gce-canvas-cards')?.addEventListener('change', event => {
             const cb = event.target.closest('.gce-canvas-cb');
@@ -3963,6 +4142,7 @@
             buildConversationMarkdown,
             renderMarkdownPreview,
             openExportPanel,
+            wakeExporter,
             hasExportableConversation,
             scanCanvases,
             buildExportHTML,
@@ -4001,15 +4181,16 @@
     }
 
     // A shim can deliver its source before DOMContentLoaded, so the listener
-    // must be ready at document-start rather than in initializeTopPage().
+    // must be ready at document-start rather than on wake.
     if (!TEST_MODE) window.addEventListener('message', receiveInlineCanvasMessage);
     if (TEST_MODE) {
+        awake = true;
         exposeTestAPI();
         return;
     }
 
     function scheduleRouteReconcile(kind = 'poll') {
-        if (topPageReady) setTimeout(() => reconcileRoute(kind), 0);
+        if (topPageReady && awake) setTimeout(() => reconcileRoute(kind), 0);
     }
 
     function installRouteListeners() {
@@ -4025,12 +4206,12 @@
                 };
             } catch (_) { debugEvent('history.unavailable'); }
         }
-        window.addEventListener('popstate', () => { if (topPageReady) reconcileRoute('popstate'); });
+        window.addEventListener('popstate', () => { if (topPageReady && awake) reconcileRoute('popstate'); });
         window.addEventListener('pageshow', event => {
-            if (event.persisted) scheduleRouteReconcile();
+            if (event.persisted && awake) scheduleRouteReconcile();
         });
         document.addEventListener('click', event => {
-            if (!topPageReady || event.button > 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+            if (!topPageReady || !awake || event.button > 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
                 !isConversationRouteCandidate()) return;
             const action = event.target?.closest?.('button, [role="button"], a[href]');
             if (!action || action.closest('.gce-ov, .gce-fab, #gce-recovery') ||
@@ -4049,34 +4230,54 @@
         }, true);
     }
 
-    function initializeTopPage() {
-        topPageReady = true;
-        installScrollListener();
-
-        currentRouteKey = rawRouteKey(readRouteIdentity());
-        acceptRouteIdentity(readRouteIdentity());
-        discoveryDeadline = isConversationRouteCandidate() ? Number.POSITIVE_INFINITY : 0;
-        reconcileRoute();
-        routeTimer = setInterval(() => {
-            const routeChanged = lastLocationHref !== location.href || deriveRouteKey() !== currentRouteKey;
-            if (routeChanged) {
-                discoveryDeadline = isConversationRouteCandidate() ? Number.POSITIVE_INFINITY : 0;
-                reconcileRoute();
-            } else if (observerRoot && observerRoot !== document.documentElement && observerRoot !== getConversationHost()) {
-                // Rebind the visible host without erasing detached turns or UI.
-                invalidateHydration();
-                reconcileRoute();
-            } else if ((fabEl && (!fabEl.isConnected || !document.getElementById('gce-styles'))) ||
-                (recoveryEl && (!recoveryEl.isConnected || !document.getElementById('gce-styles')))) {
-                reconcileTargetState();
-            } else if (!fabEl && !getConversationHost() && Date.now() >= discoveryDeadline) {
-                stopObserver();
+    function wakeExporter({ openPanel = true } = {}) {
+        if (!isPotentialAIModeURL()) {
+            if (openPanel && document.body) {
+                showToast('Nothing to export yet. Open an AI Mode thread or scroll to load canvases.', true);
             }
-        }, 500);
+            return false;
+        }
+        const wasAwake = awake;
+        awake = true;
+        installRouteListeners();
+        if (!topPageReady) {
+            topPageReady = true;
+            installScrollListener();
+        }
+        if (!wasAwake) {
+            const next = readRouteIdentity();
+            const nextKey = rawRouteKey(next);
+            if (currentRouteKey && currentRouteKey !== nextKey) resetRouteState(nextKey);
+            else currentRouteKey = nextKey;
+            acceptRouteIdentity(next);
+            discoveryDeadline = isConversationRouteCandidate() ? Number.POSITIVE_INFINITY : 0;
+        }
+        reconcileRoute();
+        if (!routeTimer) {
+            routeTimer = setInterval(() => {
+                if (!awake) return;
+                const routeChanged = lastLocationHref !== location.href || deriveRouteKey() !== currentRouteKey;
+                if (routeChanged) {
+                    discoveryDeadline = isConversationRouteCandidate() ? Number.POSITIVE_INFINITY : 0;
+                    reconcileRoute();
+                } else if (observerRoot && observerRoot !== document.documentElement && observerRoot !== getConversationHost()) {
+                    // Rebind the visible host without erasing detached turns or UI.
+                    invalidateHydration();
+                    reconcileRoute();
+                } else if ((fabEl && (!fabEl.isConnected || !document.getElementById('gce-styles'))) ||
+                    (recoveryEl && (!recoveryEl.isConnected || !document.getElementById('gce-styles')))) {
+                    reconcileTargetState();
+                } else if (!fabEl && !getConversationHost() && Date.now() >= discoveryDeadline) {
+                    stopObserver();
+                }
+            }, 500);
+        }
+        if (openPanel && document.body) openExportPanel();
+        return true;
     }
-    installRouteListeners();
-    if (document.readyState === 'loading')
-        document.addEventListener('DOMContentLoaded', initializeTopPage, { once: true });
-    else initializeTopPage();
+
+    window.addEventListener(WAKE_EVENT, event => {
+        wakeExporter({ openPanel: event?.detail?.openPanel !== false });
+    });
 
 })();
