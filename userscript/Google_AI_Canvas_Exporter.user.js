@@ -4,7 +4,7 @@
 // @author            lowestprime x Claude Opus 4.6 Max Agent (MindTheGapLab mobile fork)
 // @namespace         mindthegaplab/google-ai-canvas-exporter
 // @license           MIT
-// @version           5.0.14-mtgl.1
+// @version           5.0.14-mtgl.2
 // @homepageURL       https://github.com/MindTheGapLab/google-ai-canvas-exporter/tree/MindTheGapLab-mobile
 // @updateURL         https://raw.githubusercontent.com/MindTheGapLab/google-ai-canvas-exporter/MindTheGapLab-mobile/userscript/Google_AI_Canvas_Exporter.user.js
 // @downloadURL       https://raw.githubusercontent.com/MindTheGapLab/google-ai-canvas-exporter/MindTheGapLab-mobile/userscript/Google_AI_Canvas_Exporter.user.js
@@ -23,11 +23,14 @@
     // Only fixed event names, counters and booleans; no content, URLs or identifiers.
     const DEBUG = false;
     const TAG = '[GCE]';
-    const VERSION = '5.0.14-mtgl.1';
+    const VERSION = '5.0.14-mtgl.2';
     const INLINE_MESSAGE = 'gce-inline-canvas-v1';
     const MAX_INLINE_HTML = 5_000_000;
     const WAKE_EVENT = 'gce:open';
     const FAB_POS_STORAGE_KEY = 'gce.fabPos.v1';
+    const MAX_HYDRATION_STEPS = 1200;
+    const MAX_HYDRATION_MS = 240_000;
+    const HYDRATION_STRIDE = 0.9;
     const DEBUG_EVENTS = new Set([
         'frame.shim', 'frame.blob', 'frame.forwarded', 'top.ready',
         'canvas.legacy-source', 'canvas.inline', 'canvas.modern', 'canvas.legacy',
@@ -283,6 +286,7 @@
     let hydratedHost = null;
     let hydratedScrollExtent = '';
     let lastHydrationResult = null;
+    let hydrationResume = null;
     const pendingProbeRoots = new Set();
     let scrollListening = false;
 
@@ -2406,6 +2410,7 @@
         hydratedRouteKey = '';
         hydratedTurnCount = -1;
         lastHydrationResult = null;
+        hydrationResume = null;
         currentRouteKey = routeKey;
         removeExporterUI();
     }
@@ -2444,6 +2449,7 @@
             debugObservation.mounted = debugObservation.quarantined = debugObservation.rejected = 0;
             clearPendingContinuity();
             abortHydration();
+            hydrationResume = null;
             stopObserver();
             registry.length = 0;
             turnCache.clear();
@@ -2817,7 +2823,13 @@
             container === document.documentElement || container === document.body ? window.scrollY : 0);
     }
 
-    function waitForMutationQuiet(root, signal, quietMs = 250, maxMs = 1200) {
+    function isMobileViewport() {
+        return (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+            (window.innerWidth || 0) <= 768;
+    }
+
+    function waitForMutationQuiet(root, signal, quietMs = isMobileViewport() ? 220 : 120,
+        maxMs = isMobileViewport() ? 1200 : 600) {
         return new Promise(resolve => {
             if (signal.aborted) return resolve(false);
             let quietTimer;
@@ -2884,7 +2896,14 @@
         nextTurnOrder = ordered.length;
     }
 
-    async function hydrateConversation(onProgress) {
+    function getValidHydrationResume(route, epoch, host, container) {
+        if (!hydrationResume) return null;
+        if (hydrationResume.route !== route || hydrationResume.epoch !== epoch) return null;
+        if (hydrationResume.hostRef?.deref() !== host || hydrationResume.containerRef?.deref() !== container) return null;
+        return hydrationResume.top > 0 ? hydrationResume : null;
+    }
+
+    async function hydrateConversation(onProgress, { forceRestart = false } = {}) {
         if (hydrationPromise) return hydrationPromise;
         const route = currentRouteKey || deriveRouteKey();
         const epoch = conversationEpoch;
@@ -2892,6 +2911,10 @@
             (currentRouteKey || deriveRouteKey()) === route && deriveRouteKey() === route &&
             isConversationRouteCandidate();
         if (!isCurrent()) return { partial: true, turns: turnCache.size, reason: 'navigation' };
+        if (forceRestart) {
+            hydrationResume = null;
+            invalidateHydration();
+        }
         // Refresh mounted responses/dates before considering a previous sweep.
         captureMountedTurns();
         const host = getConversationHost();
@@ -2900,7 +2923,7 @@
             return { partial: turnCache.size > 0, turns: turnCache.size, reason: 'unmounted' };
         let container = getScrollContainer(segments);
         const extent = () => `${container.scrollHeight}:${container.clientHeight || window.innerHeight || 600}`;
-        if (hydratedRouteKey === route && hydratedTurnCount === turnCache.size &&
+        if (!forceRestart && hydratedRouteKey === route && hydratedTurnCount === turnCache.size &&
             hydratedRevision === conversationRevision && hydratedScrollRoot?.deref() === container &&
             hydratedHost?.deref() === host &&
             hydratedScrollExtent === extent() && lastHydrationResult && !lastHydrationResult.partial) {
@@ -2908,6 +2931,7 @@
             return lastHydrationResult;
         }
 
+        const resume = !forceRestart ? getValidHydrationResume(route, epoch, host, container) : null;
         const controller = new AbortController();
         hydrationController = controller;
         const { signal } = controller;
@@ -2926,18 +2950,22 @@
             };
             hydrationRestore = restore;
             const started = Date.now();
-            const seen = new Set();
+            const seen = resume ? new Set(resume.seen) : new Set();
             let traversedHost = host;
             let stableBottom = 0;
             let lastCount = -1;
             let lastExtent = '';
+            let lastViewport = Math.max(container.clientHeight || window.innerHeight || 600, 200);
+            const initialMaxTop = Math.max(0, container.scrollHeight - lastViewport);
+            const startTop = resume ? Math.min(initialMaxTop, resume.top) : 0;
+            let lastTop = startTop;
             let steps = 0;
             let viewportChanges = 0;
             let partial = false;
             let reason = '';
             let capturedTurns = turnCache.size;
             try {
-                if (savedTop !== 0) setScrollPosition(container, 0);
+                if (savedTop !== startTop) setScrollPosition(container, startTop);
                 let quiet = await waitForMutationQuiet(host, signal);
                 while (!signal.aborted && isCurrent()) {
                     const activeHost = getConversationHost();
@@ -2949,19 +2977,21 @@
                     }
                     const activeViewport = getScrollContainer(mounted);
                     if (activeViewport !== container || activeHost !== traversedHost) {
-                        if (++viewportChanges > 4 || Date.now() - started >= 30000) {
+                        if (++viewportChanges > 4 || Date.now() - started >= MAX_HYDRATION_MS) {
                             partial = true;
                             reason = 'viewport';
                             break;
                         }
                         orderHydratedTurns(seen);
                         seen.clear();
+                        hydrationResume = null;
                         traversedHost = activeHost;
                         container = activeViewport;
                         if (!savedPositions.has(container)) savedPositions.set(container, getScrollPosition(container));
                         stableBottom = 0;
                         lastCount = -1;
                         lastExtent = '';
+                        lastTop = 0;
                         if (getScrollPosition(container) !== 0) setScrollPosition(container, 0);
                         quiet = await waitForMutationQuiet(activeHost, signal);
                         continue;
@@ -2979,8 +3009,10 @@
                         ? Math.min(200, Math.max(0, Math.round((window.innerHeight || vv.height) - vv.height)))
                         : 0;
                     const viewport = Math.max(container.clientHeight || window.innerHeight || 600, 200);
+                    lastViewport = viewport;
                     const maxTop = Math.max(0, container.scrollHeight - viewport);
                     const top = getScrollPosition(container);
+                    lastTop = top;
                     const atBottom = top >= maxTop - (28 + vvDelta);
                     const currentExtent = extent();
                     if (atBottom && turnCache.size === lastCount && added === 0 && currentExtent === lastExtent) stableBottom++;
@@ -2993,12 +3025,12 @@
                         if (partial) reason = 'streaming';
                         break;
                     }
-                    if (++steps >= 200 || Date.now() - started >= 30000) {
+                    if (++steps >= MAX_HYDRATION_STEPS || Date.now() - started >= MAX_HYDRATION_MS) {
                         partial = true;
                         reason = 'limit';
                         break;
                     }
-                    const nextTop = Math.min(maxTop, top + Math.max(1, Math.floor(viewport * 0.75)));
+                    const nextTop = Math.min(maxTop, top + Math.max(1, Math.floor(viewport * HYDRATION_STRIDE)));
                     if (nextTop !== top) setScrollPosition(container, nextTop);
                     quiet = await waitForMutationQuiet(getConversationHost() || host, signal);
                 }
@@ -3022,7 +3054,10 @@
             const cancelled = signal.aborted || !isCurrent();
             const result = { partial: partial || cancelled, turns: capturedTurns,
                 ...(reason || cancelled ? { reason: cancelled ? 'navigation' : reason } : {}) };
-            if (!cancelled && !result.partial) {
+            if (!isCurrent()) {
+                hydrationResume = null;
+            } else if (!cancelled && !result.partial) {
+                hydrationResume = null;
                 hydratedRouteKey = route;
                 hydratedTurnCount = turnCache.size;
                 hydratedRevision = conversationRevision;
@@ -3030,6 +3065,15 @@
                 hydratedHost = new WeakRef(traversedHost);
                 hydratedScrollExtent = extent();
                 lastHydrationResult = result;
+            } else if (seen.size > 0 && lastTop > 0) {
+                hydrationResume = {
+                    route,
+                    epoch,
+                    hostRef: new WeakRef(traversedHost),
+                    containerRef: new WeakRef(container),
+                    top: Math.max(0, lastTop - Math.floor(lastViewport * 0.25)),
+                    seen: new Set(seen)
+                };
             }
             return result;
         })().finally(() => {
@@ -3533,7 +3577,7 @@
         const convSection = hasConv ? `
             <div class="gce-sl">CONVERSATION <span class="gce-pill" id="gce-turn-count">${initialSummary.segmentCount} segment${initialSummary.segmentCount !== 1 ? 's' : ''}</span></div>
             <div class="gce-preview-meta" id="gce-composition">${escapeHTML(formatConversationComposition(initialSummary))}</div>
-            <div class="gce-warn" id="gce-hydration-status">Hydrating the thread to find virtualized segments…</div>
+            <div class="gce-warn" id="gce-hydration-status">Ready to hydrate virtualized segments on demand.</div>
             <div class="gce-ci">
                 <div class="gce-cr">
                     <input type="checkbox" id="gce-inc-conv" ${prefs.includeConversation ? 'checked' : ''}>
@@ -3553,17 +3597,17 @@
                 </div>
                 <div class="gce-preview-head">
                     <span class="gce-sl" style="margin:0">PREVIEW</span>
-                    <button class="gce-sa" id="gce-refresh-preview" type="button">Refresh preview</button>
+                    <button class="gce-sa" id="gce-refresh-preview" type="button">Hydrate thread</button>
                 </div>
-                <div class="gce-preview-meta" id="gce-preview-meta">Full preview will render after hydration.</div>
+                <div class="gce-preview-meta" id="gce-preview-meta">Showing cached segments.</div>
                 <div class="gce-preview-grid">
                     <div class="gce-preview-pane">
                         <span class="gce-ml">Raw Markdown</span>
-                        <textarea class="gce-prev" id="gce-md-preview" readonly>Hydrating conversation…</textarea>
+                        <textarea class="gce-prev" id="gce-md-preview" readonly></textarea>
                     </div>
                     <div class="gce-preview-pane">
                         <span class="gce-ml">Rendered Preview</span>
-                        <div class="gce-rendered" id="gce-rendered-preview" role="document" aria-label="Rendered Markdown preview">Hydrating conversation…</div>
+                        <div class="gce-rendered" id="gce-rendered-preview" role="document" aria-label="Rendered Markdown preview"></div>
                     </div>
                 </div>
             </div>` : '';
@@ -3620,16 +3664,33 @@
         ov.addEventListener('click', e => { if (e.target === ov) closePanel(); });
         ov.querySelector('.gce-x').onclick = closePanel;
 
-        let hydrationResult = { partial: false, turns: turnCache.size };
-        let hydrationFinished = false;
+        const refreshBtn = ov.querySelector('#gce-refresh-preview');
+        const hasValidResume = () => !!(hydrationResume && hydrationResume.route === panelRoute &&
+            hydrationResume.epoch === panelEpoch && hydrationResume.top > 0);
+        const alreadyHydrated = !!(lastHydrationResult && !lastHydrationResult.partial &&
+            hydratedRouteKey === panelRoute && hydratedTurnCount === turnCache.size &&
+            hydratedRevision === conversationRevision);
+        let hydrationResult = alreadyHydrated ? lastHydrationResult : { partial: !alreadyHydrated, turns: turnCache.size };
+        let hydrationFinished = alreadyHydrated;
+        let userStoppedHydration = false;
         let exporting = false;
         const hydrationStatus = result => {
             if (!result.partial) return `Hydration complete: ${result.turns} segment${result.turns === 1 ? '' : 's'} ready.`;
+            if (result.reason === 'stopped') {
+                return `Hydration paused at ${result.turns} cached segment${result.turns === 1 ? '' : 's'}. Click "Continue hydration" to resume or export now.`;
+            }
             const detail = result.reason === 'streaming' ? 'The response is still updating' :
                 result.reason === 'unmounted' ? 'The conversation is temporarily not mounted' :
                 result.reason === 'viewport' ? 'The conversation viewport changed during loading' :
                 result.reason === 'navigation' ? 'Hydration was interrupted' : 'Hydration reached its safety limit';
-            return `${detail}; ${result.turns} cached segments are available as a partial snapshot.`;
+            return `${detail}; ${result.turns} cached segment${result.turns === 1 ? '' : 's'} available. Click "Continue hydration" to resume.`;
+        };
+        const syncHydrateButton = () => {
+            if (!refreshBtn) return;
+            if (hydrationPromise) refreshBtn.textContent = 'Stop hydrating';
+            else if (hasValidResume()) refreshBtn.textContent = 'Continue hydration';
+            else if (hydrationFinished && !hydrationResult.partial) refreshBtn.textContent = 'Re-hydrate';
+            else refreshBtn.textContent = 'Hydrate thread';
         };
         const updateConversationPanel = (status, { renderPreview = false } = {}) => {
             const currentTurns = getCachedTurns();
@@ -3640,6 +3701,7 @@
             if (compositionEl) compositionEl.textContent = formatConversationComposition(summary);
             const statusEl = ov.querySelector('#gce-hydration-status');
             if (statusEl && status) statusEl.textContent = status;
+            syncHydrateButton();
             if (!renderPreview) return;
             const previewEl = ov.querySelector('#gce-md-preview');
             const renderedEl = ov.querySelector('#gce-rendered-preview');
@@ -3656,8 +3718,9 @@
             renderedEl.innerHTML = renderMarkdownPreview(md);
             const previewMeta = ov.querySelector('#gce-preview-meta');
             if (previewMeta) {
-                const hydrationLabel = !hydrationFinished ? 'loading history' :
-                    hydrationResult.partial ? 'partial hydration' : 'hydration complete';
+                const hydrationLabel = hydrationPromise ? 'hydrating history' :
+                    hydrationFinished && !hydrationResult.partial ? 'hydration complete' :
+                    hasValidResume() ? 'partial cache (resumable)' : 'mounted cache only';
                 previewMeta.textContent = `${md.length.toLocaleString()} characters · ` +
                     `${summary.segmentCount} segment${summary.segmentCount === 1 ? '' : 's'} · ` +
                     `${summary.promptCount} prompt${summary.promptCount === 1 ? '' : 's'} · ` +
@@ -3666,21 +3729,36 @@
             }
         };
 
+        async function runHydrationPass({ forceRestart = false } = {}) {
+            if (!panelActive()) return null;
+            userStoppedHydration = false;
+            hydrationFinished = false;
+            const verb = !forceRestart && hasValidResume() ? 'Resuming hydration' : forceRestart ? 'Re-hydrating thread' : 'Hydrating thread';
+            updateConversationPanel(`${verb}…`, { renderPreview: false });
+            try {
+                const result = await hydrateConversation(progress => {
+                    if (panelActive()) {
+                        updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached (step ${progress.steps + 1})`);
+                    }
+                }, { forceRestart });
+                if (!panelActive()) return result;
+                hydrationResult = userStoppedHydration && result.partial ? { ...result, reason: 'stopped' } : result;
+                hydrationFinished = !hydrationResult.partial;
+                updateConversationPanel(hydrationStatus(hydrationResult), { renderPreview: true });
+                return hydrationResult;
+            } catch (_) {
+                if (panelActive()) updateConversationPanel('Hydration could not finish. Click "Continue hydration" to retry.', { renderPreview: true });
+                return null;
+            }
+        }
+
         if (hasConv) {
-            // Show the verified cache immediately while older virtualized turns load.
-            updateConversationPanel('Loading earlier segments…', { renderPreview: true });
-            hydrateConversation(progress => {
-                if (panelActive()) {
-                    updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached`);
-                }
-            }).then(result => {
-                hydrationResult = result;
-                hydrationFinished = true;
-                if (!panelActive()) return;
-                updateConversationPanel(hydrationStatus(result), { renderPreview: true });
-            }).catch(() => {
-                if (panelActive()) updateConversationPanel('History loading could not finish. Close and reopen the exporter to retry.');
-            });
+            const initialMsg = alreadyHydrated
+                ? hydrationStatus(lastHydrationResult)
+                : hasValidResume()
+                    ? `${initialSummary.segmentCount} cached segment${initialSummary.segmentCount === 1 ? '' : 's'} ready (partial). Click "Continue hydration" to resume from checkpoint.`
+                    : `Showing ${initialSummary.segmentCount} cached segment${initialSummary.segmentCount === 1 ? '' : 's'}. Click "Hydrate thread" to load virtualized history, or export directly.`;
+            updateConversationPanel(initialMsg, { renderPreview: true });
         }
 
         const titleInput = ov.querySelector('#gce-thread-title');
@@ -3711,28 +3789,20 @@
                 if (key === 'frontmatter' || key === 'turnDates') schedulePreviewRefresh();
             });
         }
-        ov.querySelector('#gce-refresh-preview')?.addEventListener('click', async event => {
+        refreshBtn?.addEventListener('click', async event => {
             if (!panelActive()) return;
             if (!event.isTrusted) {
                 updateConversationPanel(null, { renderPreview: true });
                 return;
             }
-            hydrationFinished = false;
-            updateConversationPanel('Re-hydrating thread…', { renderPreview: false });
-            invalidateHydration();
-            try {
-                const result = await hydrateConversation(progress => {
-                    if (panelActive()) {
-                        updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached`);
-                    }
-                });
-                if (!panelActive()) return;
-                hydrationResult = result;
-                hydrationFinished = true;
-                updateConversationPanel(hydrationStatus(result), { renderPreview: true });
-            } catch (_) {
-                if (panelActive()) updateConversationPanel('Refresh could not finish.', { renderPreview: true });
+            if (hydrationPromise) {
+                userStoppedHydration = true;
+                abortHydration();
+                syncHydrateButton();
+                return;
             }
+            const forceRestart = hydrationFinished && !hydrationResult.partial && !hasValidResume();
+            await runHydrationPass({ forceRestart });
         });
 
         ov.querySelector('#gce-canvas-cards')?.addEventListener('change', event => {
@@ -3777,13 +3847,15 @@
                 const wantConv = (mode === 'all' || mode === 'conv') && hasExportableConversation() &&
                     (mode !== 'all' || ov.querySelector('#gce-inc-conv')?.checked !== false);
                 if (wantConv) {
-                    hydrationResult = await hydrateConversation(progress => {
-                        if (panelActive()) {
-                            updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached`);
-                        }
-                    });
-                    if (!panelActive()) return;
-                    hydrationFinished = true;
+                    if (!userStoppedHydration) {
+                        hydrationResult = await hydrateConversation(progress => {
+                            if (panelActive()) {
+                                updateConversationPanel(`Hydrating… ${progress.turns} segment${progress.turns === 1 ? '' : 's'} cached (step ${progress.steps + 1})`);
+                            }
+                        });
+                        if (!panelActive()) return;
+                        hydrationFinished = !hydrationResult.partial;
+                    }
                     srcURL = location.href;
                     captureMountedTurns();
                     const title = ov.querySelector('#gce-thread-title')?.value.trim() || threadTitle;
